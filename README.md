@@ -33,6 +33,8 @@
 ### 🔍 Process List & Search
 - Displays all currently running processes with their name and PID.
 - Use the **search box** to filter by process name or PID in real time.
+- Refreshes preserve the selected process and scroll position. If the process exits, its replacement stays unselected even when Windows reuses the PID.
+- PLimit checks the process creation time before applying changes or terminating a process. If Windows prevents verification, the row remains visible and the action is skipped.
 
 ### ⚡ CPU Priority
 Right-click a process to set its CPU scheduling priority:
@@ -54,7 +56,7 @@ Control disk access priority for a process:
 - **Very Low** — Minimal disk access (background tasks)
 
 ### 🧩 CPU Affinity
-Restrict a process to specific CPU cores via the right-click context menu. At least one core must remain enabled.
+Restrict a process to specific CPU cores via the right-click context menu. The menu lists the processors Windows reports as available for that process. At least one core must remain enabled.
 
 ### 🚀 Process Priority Boost
 Use **Automation & Rules… → Responsiveness** to enable foreground boosting. PLimit temporarily raises a Normal-priority foreground application to Above Normal, then restores its priority when focus changes or boosting is disabled. Explicit saved priorities, efficiency rules, excluded applications, and non-Normal priorities take precedence.
@@ -93,6 +95,8 @@ Existing exact-name rules load as enabled, with zero cooldown and the previous f
 ### 📝 Continuous Rules & Activity
 **Enforce saved settings** applies saved priority, affinity, dynamic boost, efficiency and I/O settings to existing and newly launched applications, checking them every five seconds. Enforcement runs independently of searching, hovering over the list, or minimizing the window.
 
+When no automation or saved settings are active, the background worker stops scanning processes once it restores temporary changes. It continues checking the configuration so new rules take effect without restarting PLimit.
+
 The **Activity** tab shows the latest 250 actions and failures for this session. Temporary priority and affinity changes are restored on normal exit; external changes are preserved. Process identity includes creation time, and native handles remain tied to the original instance. Forced termination or a system crash cannot run this restoration.
 
 ### 🌿 Efficiency Mode
@@ -113,7 +117,9 @@ A live bar graph at the bottom of the window shows:
 | **Enforce saved settings** | Applies saved settings at startup, to new instances, and while PLimit remains open (reuses the previous startup preference) |
 | **Automation & Rules…** | Saves global boost/balance options and per-process exclusions/limiter rules to `Settings/automation.json` |
 
-Settings are stored next to the executable. Automation rules are saved explicitly through their dialogs, independently of **Save settings**. Invalid files are reported in Activity; the background engine retains the last valid configuration until the files are corrected. Disabling enforcement always stops saved-setting enforcement. The automation engine is part of the application, not a Windows service, so PLimit must remain open.
+Settings are stored next to the executable. Saved process settings match names case-insensitively with or without the `.exe` suffix. If an older `processes.json` contains duplicate names, PLimit reads and updates the last matching entry. Deleting settings removes all entries for that name.
+
+Automation rules are saved explicitly through their dialogs, independently of **Save settings**. Activity reports invalid files. The background engine retains the last valid configuration until the files are corrected. Disabling enforcement always stops saved-setting enforcement. PLimit must remain open for automation to run.
 
 ---
 

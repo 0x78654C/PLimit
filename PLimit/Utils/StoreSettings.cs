@@ -4,13 +4,31 @@
     {
         public StoreSettings() { }
 
+        // Legacy files can contain duplicates. The last entry is the one enforcement uses.
+        internal static IReadOnlyDictionary<string, ProcessData> LoadByName(string path)
+        {
+            var settings = new Dictionary<string, ProcessData>(StringComparer.OrdinalIgnoreCase);
+            if (!File.Exists(path)) return settings;
+
+            foreach (var item in Json.JsonManage.ReadJsonFromFile<ProcessData[]>(path))
+            {
+                if (item == null) continue;
+                string name = AutomationSettings.NormalizeName(item.ProcessName);
+                if (name.Length > 0) settings[name] = item;
+            }
+            return settings;
+        }
+
+        private static bool Matches(ProcessData? item, string name) =>
+            item != null && string.Equals(AutomationSettings.NormalizeName(item.ProcessName), name, StringComparison.OrdinalIgnoreCase);
+
         internal void SaveAppliedSetting(IWin32Window owner, SettingType settingType, string processName, string value)
         {
             try
             {
                 UpdateSetting(settingType, processName, value);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException or ArgumentException)
             {
                 MessageBox.Show(owner,
                     $"The process setting was applied, but could not be saved: {ex.Message}",
@@ -32,15 +50,13 @@
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(processName);
             ArgumentNullException.ThrowIfNull(value);
-
-            if (!Directory.Exists(GlobalVars.LogDirPath))
-                Directory.CreateDirectory(GlobalVars.LogDirPath);
+            string name = AutomationSettings.NormalizeName(processName);
+            ArgumentException.ThrowIfNullOrWhiteSpace(name, nameof(processName));
 
             Json.JsonManage.UpdateJsonFileParameter<List<ProcessData>>(GlobalVars.LogFilePath, data =>
             {
                 data.RemoveAll(static item => item is null);
-                var processData = data.FirstOrDefault(d =>
-                    string.Equals(d.ProcessName, processName, StringComparison.OrdinalIgnoreCase));
+                var processData = data.LastOrDefault(d => Matches(d, name));
 
                 if (processData == null)
                 {
@@ -95,13 +111,10 @@
         /// if the specified setting type is not recognized.</returns>
         public string? GetSetting(string processName, SettingType settingType)
         {
-            if (!File.Exists(GlobalVars.LogFilePath))
+            var settings = LoadByName(GlobalVars.LogFilePath);
+            if (!settings.TryGetValue(AutomationSettings.NormalizeName(processName), out var processData))
                 return string.Empty;
 
-            var data = Json.JsonManage.ReadJsonFromFile<ProcessData[]>(GlobalVars.LogFilePath);
-            var processData = data.FirstOrDefault(d =>
-                d != null && string.Equals(d.ProcessName, processName, StringComparison.OrdinalIgnoreCase));
-            if (processData == null) { return ""; }
             return settingType switch
             {
                 SettingType.ProcessName => processData.ProcessName,
@@ -132,8 +145,15 @@
         /// This operation is not reversible.</remarks>
         /// <param name="processName">The name of the process whose settings should be deleted. Cannot be null or empty.</param>
         public void DeleteSetting(string processName)
-           => Json.JsonManage.DeleteJsonData<ProcessData>(GlobalVars.LogFilePath, data =>
-               data.Where(d => d == null || string.Equals(d.ProcessName, processName, StringComparison.OrdinalIgnoreCase)));
+            => DeleteSetting(GlobalVars.LogFilePath, processName);
+
+        internal static bool DeleteSetting(string path, string processName)
+        {
+            string name = AutomationSettings.NormalizeName(processName);
+            ArgumentException.ThrowIfNullOrWhiteSpace(name, nameof(processName));
+            return Json.JsonManage.DeleteJsonData<ProcessData>(path, data =>
+                data.Where(item => Matches(item, name))) > 0;
+        }
 
         /// <summary>
         /// Specifies the types of process settings that can be configured or queried.

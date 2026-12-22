@@ -1,55 +1,77 @@
-namespace PLimit.Utils
+using System.ComponentModel;
+using System.Diagnostics;
+
+namespace PLimit.Utils;
+
+/// <summary>A selected process instance, captured before any dialog or change to the list.</summary>
+internal readonly record struct ProcessTarget(ProcessIdentity Identity, string ProcessName)
 {
-    /// <summary>
-    /// Resolves either the current UI selection or a PID supplied while loading
-    /// saved settings. The process name is present only for direct user actions.
-    /// </summary>
-    internal readonly record struct ProcessTarget(int ProcessId, string? ProcessName)
+    internal static bool TryResolve(DoubleBufferedListView list, string pid, out ProcessTarget target, bool silent = false)
     {
-        public bool IsUserAction => ProcessName != null;
+        target = default;
+        bool selected = string.IsNullOrWhiteSpace(pid);
+        var item = selected
+            ? list.SelectedItems.Cast<ListViewItem>().FirstOrDefault()
+            : list.Items.Cast<ListViewItem>().FirstOrDefault(row => row.SubItems.Count >= 2 && row.SubItems[1].Text == pid);
 
-        public static bool TryResolve(
-            DoubleBufferedListView processesListBox,
-            string pid,
-            out ProcessTarget target)
+        if (item?.Tag is ProcessSnapshot { Identity: { } identity } snapshot && identity.Pid > 0)
         {
-            string processIdText;
-            string? processName = null;
-
-            if (string.IsNullOrWhiteSpace(pid))
-            {
-                if (processesListBox.SelectedItems.Count == 0)
-                {
-                    MessageBox.Show("Select a process first.", "Process Limiter", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    target = default;
-                    return false;
-                }
-
-                var selectedItem = processesListBox.SelectedItems[0];
-                if (selectedItem.SubItems.Count < 2)
-                {
-                    MessageBox.Show("The selected process data is incomplete. Refresh the process list.", "Process Limiter", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    target = default;
-                    return false;
-                }
-
-                processName = selectedItem.SubItems[0].Text;
-                processIdText = selectedItem.SubItems[1].Text;
-            }
-            else
-            {
-                processIdText = pid;
-            }
-
-            if (!int.TryParse(processIdText, out int processId) || processId <= 0)
-            {
-                MessageBox.Show("Invalid PID. Refresh the process list!", "Process Limiter", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                target = default;
-                return false;
-            }
-
-            target = new ProcessTarget(processId, processName);
+            target = new(identity, snapshot.Name);
             return true;
         }
+
+        // Compatibility for callers of ReadSettings that supply their own untagged rows.
+        // Never reconstruct a missing creation time from a newer process for a captured row.
+        if (!selected && item != null && item.Tag == null && int.TryParse(pid, out int id) && id > 0)
+        {
+            try
+            {
+                using var process = Process.GetProcessById(id);
+                if (string.Equals(process.ProcessName, item.Text, StringComparison.OrdinalIgnoreCase))
+                {
+                    target = new(new(id, process.StartTime.ToFileTimeUtc()), process.ProcessName);
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ArgumentException or NotSupportedException) { }
+        }
+
+        if (!silent)
+            MessageBox.Show(list, "The selected process could not be verified. Refresh the process list and try again.",
+                "Process Limiter", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return false;
+    }
+
+    internal bool TryApply(Action<WindowsAutomationProcess> apply, bool silent = false, bool terminate = false)
+    {
+        try
+        {
+            using var process = WindowsAutomationProcess.OpenForAction(this, terminate);
+            apply(process);
+            return true;
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ArgumentException
+            or NotSupportedException or InvalidDataException or OverflowException)
+        {
+            if (!silent)
+                MessageBox.Show($"Unable to update {ProcessName} (PID {Identity.Pid}). {ex.Message}",
+                    "Process Limiter", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
+        }
+    }
+
+    internal static bool ApplySetting(Form form, DoubleBufferedListView list, Label count, TextBox search,
+        string pid, bool isStartUp, StoreSettings.SettingType setting, string value,
+        Action<WindowsAutomationProcess> apply)
+    {
+        if (!TryResolve(list, pid, out var target, isStartUp) || !target.TryApply(apply, isStartUp))
+            return false;
+
+        if (string.IsNullOrWhiteSpace(pid) && Properties.Settings.Default.isSaveingSettings)
+            new StoreSettings().SaveAppliedSetting(form, setting, target.ProcessName, value);
+
+        if (!isStartUp)
+            Utils.RefreshAfterAction(form, list, count, search);
+        return true;
     }
 }

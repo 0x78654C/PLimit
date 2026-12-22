@@ -21,7 +21,6 @@
             }
 
             string processName = processesListBox.SelectedItems[0].SubItems[0].Text;
-            bool removed = false;
             try
             {
                 if (!File.Exists(jsonFilePath))
@@ -30,13 +29,7 @@
                     return;
                 }
 
-                Json.JsonManage.UpdateJsonFileParameter<List<ProcessData>>(jsonFilePath, data =>
-                {
-                    removed = data.RemoveAll(item =>
-                        item == null || string.Equals(item.ProcessName, processName, StringComparison.OrdinalIgnoreCase)) > 0;
-                });
-
-                if (!removed)
+                if (!StoreSettings.DeleteSetting(jsonFilePath, processName))
                 {
                     MessageBox.Show($"There are no settings saved for: {processName}", "Process Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
@@ -48,12 +41,7 @@
                 return;
             }
 
-            from.BeginInvoke(new Action(() =>
-            {
-                var utils = new Utils();
-                utils.RefreshProcessList(from, processesListBox, label);
-                utils.SearchProcess(searchBox, processesListBox);
-            }));
+            Utils.RefreshAfterAction(from, processesListBox, label, searchBox);
         }
     }
 }

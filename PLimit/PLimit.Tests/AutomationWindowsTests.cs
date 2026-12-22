@@ -7,6 +7,15 @@ namespace PLimit.Tests;
 public class AutomationWindowsTests
 {
     [Fact]
+    public void TerminationHandle_ClosesTheVerifiedTestProcess() => WindowsTest.WithProcess(process =>
+    {
+        var target = new ProcessTarget(new(process.Id, process.StartTime.ToFileTimeUtc()), process.ProcessName);
+
+        Assert.True(target.TryApply(p => p.Terminate(), silent: true, terminate: true));
+        Assert.True(process.WaitForExit(3000));
+    });
+
+    [Fact]
     public void NativeHandle_PriorityAndAffinityRoundTrip() => WindowsTest.WithProcess(process =>
     {
         using var target = WindowsAutomationProcess.TryOpen(process, process.SessionId);
@@ -31,6 +40,9 @@ public class AutomationWindowsTests
         Assert.Null(target.CpuPercent);
         target.Sample(TimeSpan.FromSeconds(1));
         Assert.InRange(target.CpuPercent!.Value, 0, 100);
+        target.ResetSample();
+        target.Sample(TimeSpan.FromSeconds(10));
+        Assert.Null(target.CpuPercent);
     });
 
     [Fact]

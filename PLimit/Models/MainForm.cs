@@ -29,9 +29,6 @@ namespace PLimit
         private readonly SemaphoreSlim _refreshGate = new(1, 1);
         private readonly CancellationTokenSource _refreshCancellation = new();
         private IReadOnlyList<ProcessSnapshot> _processSnapshots = Array.Empty<ProcessSnapshot>();
-        private int? _lastPid;
-        private int _lastOffsetFromTop; // selectedIndex - topIndex
-        private int _lastTopIndex;
         private bool _isPointerOverProcessList;
         private bool _isClosing;
         private bool _refreshRequested;
@@ -135,123 +132,6 @@ namespace PLimit
         }
 
         /// <summary>
-        /// Load settings method. This method checks if the isLoadingSettings setting is enabled, and if so, it creates an instance of the ReadSettings class and calls its methods to read and apply the saved settings for boost, efficiency, affinity, priority, IO priority, and Wdptb (Windows Defender Process Threat Detection) for the processes displayed in the processesListBox. 
-        /// The settings are applied to the processes list box, the count of processes label, and the search process text box in the main form.
-        /// </summary>
-        private void LoadSettings()
-        {
-            if (Properties.Settings.Default.isLoadingSettings)
-            {
-                var readSettings = new ReadSettings();
-                readSettings.ReadSettingsBoost(processesListBox, countProcessesLbl, searchProcessTxt, this, "", true);
-                readSettings.ReadSettingsEfficiency(processesListBox, countProcessesLbl, searchProcessTxt, this, "", true);
-                readSettings.ReadSettingsAffinity(processesListBox, countProcessesLbl, searchProcessTxt, this, "", true);
-                readSettings.ReadSettingsPriority(processesListBox, countProcessesLbl, searchProcessTxt, this, "", true);
-                readSettings.ReadSettingsIOPriority(processesListBox, countProcessesLbl, searchProcessTxt, this, "", true);
-                readSettings.ReadWdptbSettings(processesListBox, countProcessesLbl, searchProcessTxt, this, "", true);
-                this.BeginInvoke(new Action(() =>
-                {
-                    var utils = new Utils.Utils();
-                    utils.RefreshProcessList(this, processesListBox, countProcessesLbl);
-                    utils.SearchProcess(searchProcessTxt, processesListBox);
-                }));
-            }
-        }
-
-        /// <summary>
-        /// Load settings method with PID parameter. 
-        /// This method checks if the provided PID is not null or empty, and if so, it creates an instance of the ReadSettings class and calls its methods to read and apply the saved settings for boost, efficiency, affinity, priority, IO priority, and Wdptb (Windows Defender Process Threat Detection) for the process with the specified PID.
-        /// </summary>
-        /// <param name="pid"></param>
-        private void LoadSettings(string pid)
-        {
-            if (!string.IsNullOrEmpty(pid))
-            {
-                var processManage = new ProcessesManage();
-                if (!processManage.IsPidValid(pid))
-                {
-                    MessageBox.Show("Invalid PID. Refresh process list!", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
-                }
-                var readSettings = new ReadSettings();
-                readSettings.ReadSettingsBoost(processesListBox, countProcessesLbl, searchProcessTxt, this, pid, true);
-                readSettings.ReadSettingsEfficiency(processesListBox, countProcessesLbl, searchProcessTxt, this, pid, true);
-                readSettings.ReadSettingsAffinity(processesListBox, countProcessesLbl, searchProcessTxt, this, pid, true);
-                readSettings.ReadSettingsPriority(processesListBox, countProcessesLbl, searchProcessTxt, this, pid, true);
-                readSettings.ReadSettingsIOPriority(processesListBox, countProcessesLbl, searchProcessTxt, this, pid, true);
-                readSettings.ReadWdptbSettings(processesListBox, countProcessesLbl, searchProcessTxt, this, pid, true);
-                this.BeginInvoke(new Action(() =>
-                {
-                    var utils = new Utils.Utils();
-                    utils.RefreshProcessList(this, processesListBox, countProcessesLbl);
-                    utils.SearchProcess(searchProcessTxt, processesListBox);
-                }));
-            }
-        }
-
-        /// <summary>
-        /// Save ListView position (top index and selected item).
-        /// </summary>
-        private void SaveListViewPosition()
-        {
-            _lastTopIndex = ListViewScroll.SaveTopIndex(processesListBox);
-
-            int anchorIndex =
-                processesListBox.SelectedIndices.Count > 0 ? processesListBox.SelectedIndices[0] :
-                processesListBox.FocusedItem != null ? processesListBox.FocusedItem.Index :
-                _lastTopIndex;
-
-            _lastOffsetFromTop = anchorIndex - _lastTopIndex;
-
-            // PID is in SubItems[1] in your code
-            if (processesListBox.Items.Count > 0 && anchorIndex >= 0 && anchorIndex < processesListBox.Items.Count &&
-                int.TryParse(processesListBox.Items[anchorIndex].SubItems[1].Text, out int pid))
-                _lastPid = pid;
-            else
-                _lastPid = null;
-        }
-
-        /// <summary>
-        /// Restore ListView position (top index and selected item).
-        /// </summary>
-        private void RestoreListViewPosition()
-        {
-            if (processesListBox.Items.Count == 0)
-                return;
-
-            // Try to restore by PID (best)
-            if (_lastPid.HasValue)
-            {
-                string pidText = _lastPid.Value.ToString();
-                ListViewItem? found = null;
-
-                foreach (ListViewItem it in processesListBox.Items)
-                {
-                    if (it.SubItems.Count > 1 && it.SubItems[1].Text == pidText)
-                    {
-                        found = it;
-                        break;
-                    }
-                }
-
-                if (found != null)
-                {
-                    int desiredTop = Math.Max(0, found.Index - _lastOffsetFromTop);
-
-                    ListViewScroll.RestoreTopIndex(processesListBox, desiredTop);
-
-                    found.Selected = true;
-                    found.Focused = true;
-                    processesListBox.EnsureVisible(found.Index);
-                    return;
-                }
-            }
-
-            // Fallback: restore old top index (may be different item)
-            ListViewScroll.RestoreTopIndex(processesListBox, _lastTopIndex);
-        }
-
-        /// <summary>
         /// Refresh process list button click event.
         /// </summary>
         /// <param name="sender"></param>
@@ -300,6 +180,8 @@ namespace PLimit
             {
                 do
                 {
+                    // A user action queued during a timer capture needs a fresh, explicit refresh.
+                    showBusyState |= _refreshRequested;
                     _refreshRequested = false;
                     if (showBusyState)
                     {
@@ -314,12 +196,13 @@ namespace PLimit
 
                     if (_isClosing || _refreshCancellation.IsCancellationRequested)
                         return;
+                    if (_refreshRequested)
+                        continue;
 
                     // The user may open a menu while the background capture is running.
                     // Keep its target rows stable until the next refresh.
                     if (actionMenuStrip.Visible ||
-                        (!showBusyState && !_refreshRequested &&
-                         (_isPointerOverProcessList || WindowState == FormWindowState.Minimized)))
+                        (!showBusyState && (_isPointerOverProcessList || WindowState == FormWindowState.Minimized)))
                         return;
 
                     _processSnapshots = snapshots;
@@ -357,14 +240,11 @@ namespace PLimit
                 return;
             }
 
-            _refreshRequested = true;
             _ = RefreshProcessListAsync(showBusyState: true);
         }
 
         private void ApplyCurrentFilter()
         {
-            SaveListViewPosition();
-
             string query = searchProcessTxt.Text.Trim();
             var visibleProcesses = query.Length == 0
                 ? _processSnapshots
@@ -377,8 +257,6 @@ namespace PLimit
             countProcessesLbl.Text = query.Length == 0
                 ? $"Processes running: {_processSnapshots.Count}"
                 : $"Showing {visibleProcesses.Count} of {_processSnapshots.Count} processes";
-
-            RestoreListViewPosition();
         }
 
         protected override async void OnFormClosing(FormClosingEventArgs e)
@@ -614,7 +492,8 @@ namespace PLimit
                 return;
             }
 
-            Affinity.PopulateMenu(afinityToolStripMenuItem, pid, CoreToolStripMenuItem_Click);
+            Affinity.PopulateMenu(afinityToolStripMenuItem, pid, CoreToolStripMenuItem_Click,
+                processesListBox.SelectedItems[0].Tag as ProcessSnapshot);
         }
 
         /// <summary>
@@ -770,22 +649,31 @@ namespace PLimit
             prirityBoost.SetThreadPriorityBoost(this, processesListBox, countProcessesLbl, searchProcessTxt, false);
         }
 
-        /// <summary>
-        /// Load saved settings on selected process event. This method is currently empty and can be implemented to load the saved settings for the selected process when the corresponding menu item is clicked.
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
         private void loadSavedSettingsToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            this.Invoke(delegate
+            if (!ProcessTarget.TryResolve(processesListBox, "", out var target)) return;
+            try
             {
-                var selectedProcesses = processesListBox.SelectedItems;
-                if (selectedProcesses.Count > 0)
+                var settings = StoreSettings.LoadByName(GlobalVars.LogFilePath);
+                if (!settings.TryGetValue(AutomationSettings.NormalizeName(target.ProcessName), out var saved))
                 {
-                    var pid = selectedProcesses[0].SubItems[1].Text;
-                    LoadSettings(pid);
+                    MessageBox.Show(this, $"No settings are saved for {target.ProcessName}.", "Process Settings",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
                 }
-            });
+
+                var failures = new List<string>();
+                target.TryApply(process => process.ApplySaved(saved, true, true, failures.Add));
+                if (failures.Count > 0)
+                    MessageBox.Show(this, string.Join(Environment.NewLine, failures), "Process Settings",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Utils.Utils.RefreshAfterAction(this, processesListBox, countProcessesLbl, searchProcessTxt);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
+            {
+                MessageBox.Show(this, $"Unable to read the saved settings. {ex.Message}", "Process Settings",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         private void aboutButton_Click(object sender, EventArgs e)

@@ -9,6 +9,7 @@ namespace PLimit.Utils;
 internal sealed class WindowsAutomationProcess : IAutomationProcess, IDisposable
 {
     private readonly SafeProcessHandle _handle;
+    private readonly bool _automatic;
     private long _lastCpu;
     private TimeSpan? _lastSample;
     public ProcessIdentity Identity { get; }
@@ -17,12 +18,35 @@ internal sealed class WindowsAutomationProcess : IAutomationProcess, IDisposable
     public bool IsAlive => WaitForSingleObject(_handle, 0) == 258; // WAIT_TIMEOUT; exited handles are signaled.
     internal static bool SupportsAffinity => GetActiveProcessorGroupCount() == 1;
 
-    private WindowsAutomationProcess(SafeProcessHandle handle, string name, int pid)
+    private WindowsAutomationProcess(SafeProcessHandle handle, string name, int pid, bool automatic)
     {
         _handle = handle;
+        _automatic = automatic;
         Name = name;
         Check(GetProcessTimes(handle, out long created, out _, out _, out _));
         Identity = new(pid, created);
+    }
+
+    // Validate the captured identity on the same handle that will perform the action.
+    // In particular, a confirmation dialog can stay open long after the process exits.
+    internal static WindowsAutomationProcess OpenForAction(ProcessTarget target, bool terminate = false)
+    {
+        const uint queryLimitedInformation = 0x1000, setInformation = 0x0200, terminateProcess = 0x0001;
+        var handle = OpenProcess(queryLimitedInformation | (terminate ? terminateProcess : setInformation),
+            false, target.Identity.Pid);
+        try
+        {
+            Check(!handle.IsInvalid);
+            var process = new WindowsAutomationProcess(handle, target.ProcessName, target.Identity.Pid, automatic: false);
+            if (process.Identity != target.Identity)
+                throw new InvalidOperationException("The selected process has exited. Refresh the process list.");
+            return process;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
     }
 
     public static WindowsAutomationProcess? TryOpen(Process process, int sessionId)
@@ -38,7 +62,7 @@ internal sealed class WindowsAutomationProcess : IAutomationProcess, IDisposable
             handle = OpenProcess(0x101200, false, process.Id); // SYNCHRONIZE | SET_INFORMATION | QUERY_LIMITED_INFORMATION
             if (handle.IsInvalid || !IsProcessCritical(handle, out bool critical) || critical)
                 return null;
-            var result = new WindowsAutomationProcess(handle, name, process.Id);
+            var result = new WindowsAutomationProcess(handle, name, process.Id, automatic: true);
             if (result.Identity.StartTime != created) return null;
             handle = null;
             return result;
@@ -55,6 +79,12 @@ internal sealed class WindowsAutomationProcess : IAutomationProcess, IDisposable
         "System", "Registry", "Memory Compression", "Idle", "csrss", "smss", "wininit", "winlogon",
         "lsass", "services", "svchost", "dwm", "audiodg", "fontdrvhost", "MsMpEng"
     };
+
+    public void ResetSample()
+    {
+        _lastSample = null;
+        CpuPercent = null;
+    }
 
     public void Sample(TimeSpan now)
     {
@@ -82,20 +112,37 @@ internal sealed class WindowsAutomationProcess : IAutomationProcess, IDisposable
 
     public ulong Affinity
     {
-        get
-        {
-            if (!SupportsAffinity) throw new NotSupportedException("CPU affinity automation is unavailable across multiple processor groups.");
-            Check(GetProcessAffinityMask(_handle, out nuint mask, out _));
-            return mask;
-        }
+        get => GetAffinityMasks(_handle, _automatic).Mask;
         set
         {
-            if (!SupportsAffinity) throw new NotSupportedException("CPU affinity automation is unavailable across multiple processor groups.");
-            Check(GetProcessAffinityMask(_handle, out _, out nuint available));
-            if (value == 0 || (value & ~(ulong)available) != 0)
-                throw new InvalidDataException("Saved CPU affinity includes unavailable processors.");
+            var available = GetAffinityMasks(_handle, _automatic).Available;
+            if (value == 0 || (value & ~available) != 0)
+                throw new InvalidDataException("CPU affinity includes unavailable processors.");
             Check(SetProcessAffinityMask(_handle, checked((nuint)value)));
         }
+    }
+
+    private static (ulong Mask, ulong Available) GetAffinityMasks(SafeProcessHandle handle, bool automatic)
+    {
+        if (automatic && !SupportsAffinity)
+            throw new NotSupportedException("CPU affinity automation is unavailable across multiple processor groups.");
+        Check(GetProcessAffinityMask(handle, out nuint mask, out nuint available));
+        if (mask == 0 || available == 0)
+            throw new NotSupportedException("Windows could not represent this process with a single affinity mask.");
+        return (mask, available);
+    }
+
+    internal static (ulong Mask, ulong Available) ReadAffinity(int pid, ProcessSnapshot? snapshot)
+    {
+        using var handle = OpenProcess(0x1000, false, pid); // QUERY_LIMITED_INFORMATION
+        Check(!handle.IsInvalid);
+        if (snapshot != null)
+        {
+            Check(GetProcessTimes(handle, out long created, out _, out _, out _));
+            if (snapshot.Identity != new ProcessIdentity(pid, created))
+                throw new InvalidOperationException("The selected process could not be verified.");
+        }
+        return GetAffinityMasks(handle, automatic: false);
     }
 
     public void ApplySaved(ProcessData settings, bool applyPriority, bool applyAffinity, Action<string> report)
@@ -129,28 +176,31 @@ internal sealed class WindowsAutomationProcess : IAutomationProcess, IDisposable
             Apply("dynamic boost", () =>
             {
                 Check(GetProcessPriorityBoost(_handle, out bool disabled));
-                if (disabled == boost) Check(SetProcessPriorityBoost(_handle, !boost));
+                if (disabled == boost) SetBoost(boost);
             });
         if (Enum.TryParse<ProcessesManage.IO_PRIORITY_HINT>(settings.IOProperty, out var io) && Enum.IsDefined(io))
             Apply("I/O priority", () =>
             {
-                int value = (int)io;
                 int status = NtQueryInformationProcess(_handle, 33, out int current, sizeof(int), out _);
-                if (status == 0 && current == value) return;
-                if (io >= ProcessesManage.IO_PRIORITY_HINT.High)
-                    ProcessesManage.EnablePrivilege("SeIncreaseBasePriorityPrivilege");
-                status = NtSetInformationProcess(_handle, 33, ref value, sizeof(int));
-                if (status != 0) throw new InvalidOperationException($"Windows rejected I/O priority (NTSTATUS 0x{status:X8}).");
+                if (status != 0 || current != (int)io) SetIoPriority(io);
             });
     }
 
-    internal static bool SetIoPriority(int pid, ProcessesManage.IO_PRIORITY_HINT priority)
+    internal void SetBoost(bool enabled) => Check(SetProcessPriorityBoost(_handle, !enabled));
+
+    internal void SetEfficiency(bool enabled) =>
+        new EfficiencyModeHelper().SetEfficiencyMode(_handle.DangerousGetHandle(), enabled, changePriority: true);
+
+    internal void SetIoPriority(ProcessesManage.IO_PRIORITY_HINT priority)
     {
-        using var handle = OpenProcess(0x0200, false, pid);
-        if (handle.IsInvalid) return false;
+        if (priority >= ProcessesManage.IO_PRIORITY_HINT.High)
+            ProcessesManage.EnablePrivilege("SeIncreaseBasePriorityPrivilege");
         int value = (int)priority;
-        return NtSetInformationProcess(handle, 33, ref value, sizeof(int)) == 0;
+        int status = NtSetInformationProcess(_handle, 33, ref value, sizeof(int));
+        if (status != 0) throw new InvalidOperationException($"Windows rejected I/O priority (NTSTATUS 0x{status:X8}).");
     }
+
+    internal void Terminate() => Check(TerminateProcess(_handle, uint.MaxValue));
 
     private static void Check(bool success)
     {
@@ -160,6 +210,7 @@ internal sealed class WindowsAutomationProcess : IAutomationProcess, IDisposable
     public void Dispose() => _handle.Dispose();
 
     [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool IsProcessCritical(SafeProcessHandle process, out bool critical);

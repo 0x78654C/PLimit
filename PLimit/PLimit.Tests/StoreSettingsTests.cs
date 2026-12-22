@@ -68,12 +68,36 @@ public class StoreSettingsTests : IDisposable
     }
 
     [Fact]
+    public void BackgroundService_SkipsDiscoveryWhenIdleAndResumesAfterSettingsChange()
+    {
+        var settings = new AutomationSettings { Rules =
+        [
+            new() { ProcessName = "*", ExcludeBalance = true },
+            new() { ProcessName = "cmd", Enabled = false, CpuLimit = new() }
+        ] };
+        settings.Save();
+        int inspected = 0;
+        using var service = new ProcessAutomationService(_ =>
+        {
+            Interlocked.Increment(ref inspected);
+            return false;
+        }) { EnforceSavedSettings = true };
+        service.Start();
+        Assert.True(SpinWait.SpinUntil(() => service.Status.Contains("Boost:"), TimeSpan.FromSeconds(4)));
+        Assert.Equal(0, Volatile.Read(ref inspected));
+
+        settings.Rules[1].Enabled = true;
+        settings.Save();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref inspected) > 0, TimeSpan.FromSeconds(4)));
+    }
+
+    [Fact]
     public void BackgroundService_AppliesRulesToNewProcessAndSurvivesMalformedFile()
     {
         int targetPid = -1;
         using var service = new ProcessAutomationService(process => process.Id == Volatile.Read(ref targetPid))
             { EnforceSavedSettings = true };
-        Sut().UpdateSetting(StoreSettings.SettingType.Priority, "cmd", "BelowNormal");
+        Sut().UpdateSetting(StoreSettings.SettingType.Priority, "CMD.exe", "BelowNormal");
         service.Start();
         WindowsTest.WithProcess(process =>
         {
@@ -241,7 +265,7 @@ public class StoreSettingsTests : IDisposable
     [Fact]
     public void ReadSettingsPriority_AppliesSavedIdlePriority() => WindowsTest.Run(() => WindowsTest.WithProcess(process =>
     {
-        Sut().UpdateSetting(StoreSettings.SettingType.Priority, process.ProcessName, "Idle");
+        Sut().UpdateSetting(StoreSettings.SettingType.Priority, process.ProcessName + ".exe", "Idle");
         using var list = new DoubleBufferedListView();
         list.Items.Add(new ListViewItem(new[] { process.ProcessName, process.Id.ToString() }));
 
@@ -367,6 +391,49 @@ public class StoreSettingsTests : IDisposable
 
         Assert.Equal(2, setting.EnumerateObject().Count());
         Assert.Equal("High", setting.GetProperty(nameof(ProcessData.Property)).GetString());
+    }
+
+    [Fact]
+    public void SavedSettings_UpdatesTheSameEntryThatEnforcementReads()
+    {
+        Directory.CreateDirectory(_tempDir);
+        File.WriteAllText(_tempFile, """
+            [{"ProcessName":"game","Property":"Normal"},
+             {"ProcessName":" GAME.EXE ","Property":"Idle","Affinity":"3"}]
+            """);
+
+        var store = Sut();
+        Assert.Equal("Idle", store.GetSetting("Game", StoreSettings.SettingType.Priority));
+        store.UpdateSetting(StoreSettings.SettingType.Priority, "Game", "BelowNormal");
+
+        var entries = Json.JsonManage.ReadJsonFromFile<ProcessData[]>(_tempFile);
+        Assert.Equal("BelowNormal", entries[^1].Property);
+        Assert.Equal("3", store.GetSetting("game.exe", StoreSettings.SettingType.Affinity));
+        store.DeleteSetting("game");
+        Assert.Empty(Json.JsonManage.ReadJsonFromFile<ProcessData[]>(_tempFile));
+    }
+
+    [Fact]
+    public void SavedSettings_OptionalExeSuffixDoesNotCreateOrLeaveDuplicates()
+    {
+        var store = Sut();
+        store.UpdateSetting(StoreSettings.SettingType.Priority, "game.exe", "Idle");
+        store.UpdateSetting(StoreSettings.SettingType.Affinity, "GAME", "3");
+        Assert.Single(Json.JsonManage.ReadJsonFromFile<ProcessData[]>(_tempFile));
+        store.DeleteSetting("Game");
+        Assert.Empty(Json.JsonManage.ReadJsonFromFile<ProcessData[]>(_tempFile));
+    }
+
+    [Fact]
+    public void DeleteSetting_NoMatchLeavesFileUntouched()
+    {
+        Directory.CreateDirectory(_tempDir);
+        const string original = """[null, { "ProcessName": "keep", "Property": "Idle" }]""";
+        File.WriteAllText(_tempFile, original);
+
+        Sut().DeleteSetting("absent");
+
+        Assert.Equal(original, File.ReadAllText(_tempFile));
     }
 
     [Fact]

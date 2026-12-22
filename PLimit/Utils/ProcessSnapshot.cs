@@ -10,8 +10,11 @@ namespace PLimit.Utils
         string EfficiencyMode,
         bool HasStoredSettings,
         string ThreadPriorityBoost,
-        string User)
+        string User,
+        long? StartTime = null)
     {
+        public ProcessIdentity? Identity => StartTime is long created ? new(ProcessId, created) : null;
+
         public bool Matches(string query)
         {
             query = query.Trim();
@@ -32,6 +35,6 @@ namespace PLimit.Utils
             HasStoredSettings ? "Yes" : "No",
             ThreadPriorityBoost,
             User
-        });
+        }) { Tag = this };
     }
 }

@@ -1,13 +1,11 @@
-﻿using System.Diagnostics;
-
-namespace PLimit.Utils
+﻿namespace PLimit.Utils
 {
     public class Affinity
     {
 
         public Affinity() { }
 
-        internal static void PopulateMenu(ToolStripMenuItem menu, int pid, EventHandler onCoreClick)
+        internal static void PopulateMenu(ToolStripMenuItem menu, int pid, EventHandler onCoreClick, ProcessSnapshot? snapshot = null)
         {
             // Clear() removes items without disposing their handles and event handlers.
             while (menu.DropDownItems.Count > 0)
@@ -17,29 +15,28 @@ namespace PLimit.Utils
             }
             menu.Tag = null;
 
-            long mask;
+            ulong mask, available;
             try
             {
-                using var process = Process.GetProcessById(pid);
-                mask = process.ProcessorAffinity.ToInt64();
+                (mask, available) = WindowsAutomationProcess.ReadAffinity(pid, snapshot);
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException or NotSupportedException)
             {
-                menu.DropDownItems.Add(new ToolStripMenuItem("Affinity unavailable (process exited or access denied)")
+                menu.DropDownItems.Add(new ToolStripMenuItem($"Affinity unavailable ({ex.Message})")
                 {
                     Enabled = false
                 });
                 return;
             }
 
-            menu.Tag = pid;
-            int coreCount = Math.Min(Environment.ProcessorCount, IntPtr.Size * 8);
-            for (int core = 0; core < coreCount; core++)
+            menu.Tag = snapshot?.Identity is { } identity ? identity : pid;
+            for (int core = 0; core < IntPtr.Size * 8; core++)
             {
+                if ((available & (1UL << core)) == 0) continue;
                 var item = new ToolStripMenuItem($"Core {core}")
                 {
                     CheckOnClick = true,
-                    Checked = (mask & (1L << core)) != 0,
+                    Checked = (mask & (1UL << core)) != 0,
                     Tag = core,
                     BackColor = DarkTheme.Surface,
                     ForeColor = DarkTheme.TextPrimary
@@ -51,7 +48,7 @@ namespace PLimit.Utils
 
         /// <summary>
         /// Set affinity for a process based on the checked cores in the context menu. 
-        /// The menu items should have their Tag set to the core index (0-based) and the parent menu's Tag set to the process ID.
+        /// Core items carry their zero-based index. The parent menu identifies the process at opening time.
         /// After changing affinity, it refreshes the process list and re-applies any search filter.
         /// </summary>
         /// <param name="from"></param>
@@ -62,86 +59,37 @@ namespace PLimit.Utils
         /// <param name="sender"></param>
         public void SetAffinity(Form from, DoubleBufferedListView processesListBox, ToolStripMenuItem? afinityToolStripMenuItem, Label label, TextBox searchBox, object? sender, string mask = "", string pidId = "", bool isStartUp = false)
         {
-            int pid;
-            if (!string.IsNullOrWhiteSpace(pidId))
+            long newMask = 0;
+            if (string.IsNullOrWhiteSpace(pidId))
             {
-                if (!int.TryParse(pidId, out pid))
-                    return;
-            }
-            else
-            {
-                if (!int.TryParse(afinityToolStripMenuItem?.Tag?.ToString(), out pid))
-                    return;
-            }
+                if (afinityToolStripMenuItem?.Tag == null) return;
+                foreach (var item in afinityToolStripMenuItem.DropDownItems.OfType<ToolStripMenuItem>())
+                    if (item.Tag is int core && item.Checked)
+                        newMask |= 1L << core;
 
-            Process p;
-            try
-            {
-                p = Process.GetProcessById(pid);
+                if (newMask == 0)
+                {
+                    if (sender is ToolStripMenuItem clicked) clicked.Checked = true;
+                    return;
+                }
+
+                if (processesListBox.SelectedItems.Count == 0 ||
+                    processesListBox.SelectedItems[0].Tag is not ProcessSnapshot selected ||
+                    !(afinityToolStripMenuItem.Tag.Equals(selected.Identity) || afinityToolStripMenuItem.Tag.Equals(selected.ProcessId)))
+                {
+                    RestoreCheckedState(sender);
+                    return;
+                }
             }
-            catch
+            else if (!long.TryParse(mask, out newMask) || newMask == 0)
             {
-                RestoreCheckedState(sender);
-                if (!isStartUp)
-                    MessageBox.Show("The process is no longer running. Refresh the process list.", "Process Limiter", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
-            using (p)
-            {
-                long newMask = 0;
-                if (string.IsNullOrEmpty(pidId))
-                {
-                    foreach (ToolStripItem tsi in afinityToolStripMenuItem!.DropDownItems)
-                    {
-                        if (tsi is ToolStripMenuItem mi && mi.Tag is int core && mi.Checked)
-                            newMask |= (1L << core);
-                    }
-
-                    // must keep at least 1 core enabled
-                    if (newMask == 0)
-                    {
-                        if (sender is ToolStripMenuItem clicked)
-                            clicked.Checked = true;
-                        return;
-                    }
-                }
-                if (!string.IsNullOrEmpty(mask) &&
-                    (!long.TryParse(mask, out newMask) || newMask == 0))
-                {
-                    return;
-                }
-
-                string processName;
-                try
-                {
-                    processName = p.ProcessName;
-                    p.ProcessorAffinity = (IntPtr)newMask; // apply enable/disable cores
-                }
-                catch
-                {
-                    RestoreCheckedState(sender);
-                    if (!isStartUp)
-                        MessageBox.Show("Failed to change processor affinity! Try running the application as administrator.", "Process Limiter", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
-                }
-
-                if (string.IsNullOrEmpty(pidId) && Properties.Settings.Default.isSaveingSettings)
-                {
-                    var storeAffinity = new StoreSettings();
-                    storeAffinity.SaveAppliedSetting(from, StoreSettings.SettingType.Affinity, processName, newMask.ToString());
-                }
-
-                if (!isStartUp)
-                {
-                    from.BeginInvoke(new Action(() =>
-                    {
-                        var utils = new Utils();
-                        utils.RefreshProcessList(from, processesListBox, label);
-                        utils.SearchProcess(searchBox, processesListBox);
-                    }));
-                }
-            }
+            if (!ProcessTarget.ApplySetting(from, processesListBox, label, searchBox, pidId, isStartUp,
+                    StoreSettings.SettingType.Affinity, newMask.ToString(),
+                    process => process.Affinity = unchecked((ulong)newMask)))
+                RestoreCheckedState(sender);
         }
 
         private static void RestoreCheckedState(object? sender)

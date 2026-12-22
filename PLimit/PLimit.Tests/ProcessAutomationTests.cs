@@ -222,9 +222,29 @@ public class ProcessAutomationTests
         process.RejectPriority = true;
         Tick(1, process);
         Assert.Equal(1, _engine.ActiveBoosts);
+        Assert.False(_engine.TryReset());
         process.RejectPriority = false;
         Tick(2, process);
         Assert.Equal(ProcessPriorityClass.Normal, process.Priority);
+        Assert.True(_engine.TryReset());
+    }
+
+    [Fact]
+    public void PausingLastLimiter_RetainsRestorationStateUntilAffinityIsRestored()
+    {
+        var process = new FakeProcess();
+        AddLimit();
+        Tick(0, process);
+        Tick(3, process);
+        Assert.Equal(3UL, process.Affinity);
+        _settings.Rules[0].Enabled = false;
+        process.RejectAffinity = true;
+        Tick(4, process);
+        Assert.False(_engine.TryReset());
+        process.RejectAffinity = false;
+        Tick(5, process);
+        Assert.Equal(15UL, process.Affinity);
+        Assert.True(_engine.TryReset());
     }
 
     [Fact]
@@ -239,6 +259,22 @@ public class ProcessAutomationTests
         Assert.Equal(3UL, process.Affinity);
         Tick(13, process);
         Assert.Equal(15UL, process.Affinity);
+    }
+
+    [Fact]
+    public void ReenablingSavedSettings_AppliesImmediately()
+    {
+        var process = new FakeProcess();
+        _saved[process.Name] = new() { ProcessName = process.Name, Property = "BelowNormal" };
+        Tick(0, process);
+        _saved.Clear();
+        Tick(1, process);
+        process.Priority = ProcessPriorityClass.Normal;
+
+        _saved[process.Name] = new() { ProcessName = process.Name, Property = "BelowNormal" };
+        Tick(2, process);
+        Assert.Equal(ProcessPriorityClass.BelowNormal, process.Priority);
+        Assert.Equal(2, process.SavedApplications);
     }
 
     [Fact]

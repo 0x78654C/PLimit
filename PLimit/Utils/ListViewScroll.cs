@@ -1,53 +1,46 @@
-﻿using System.Runtime.InteropServices;
+namespace PLimit.Utils;
 
-namespace PLimit.Utils
+/// <summary>Remember the viewport separately from the selected process across a list rebuild.</summary>
+internal readonly record struct ListViewScroll(int TopIndex, ProcessIdentity? Top, ProcessIdentity? Selected, int? SelectedOffset)
 {
-    internal static class ListViewScroll
+    public static ListViewScroll Capture(ListView list)
     {
-        private const int LVM_FIRST = 0x1000;
-        private const int LVM_GETTOPINDEX = LVM_FIRST + 39;
-        private const int LVM_ENSUREVISIBLE = LVM_FIRST + 19;
-        private const int LVM_GETITEMRECT = LVM_FIRST + 14;
-        private const int LVM_SCROLL = LVM_FIRST + 20;
-        private const int LVIR_BOUNDS = 0;
+        if (!list.IsHandleCreated || list.Items.Count == 0) return default;
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RECT { public int Left, Top, Right, Bottom; }
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        private static extern int SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        private static extern int SendMessage(IntPtr hWnd, int msg, int wParam, ref RECT lParam);
-
-        /// <summary>
-        /// Saves the current top index of the ListView.
-        /// </summary>
-        /// <param name="lv"></param>
-        /// <returns></returns>
-        public static int SaveTopIndex(ListView lv)
-        {
-            if (!lv.IsHandleCreated) lv.CreateControl();
-            return SendMessage(lv.Handle, LVM_GETTOPINDEX, 0, 0);
-        }
-
-        /// <summary>
-        /// Restores the ListView to the specified top index.
-        /// </summary>
-        /// <param name="lv"></param>
-        /// <param name="topIndex"></param>
-        public static void RestoreTopIndex(ListView lv, int topIndex)
-        {
-            if (lv.Items.Count == 0) return;
-            topIndex = Math.Clamp(topIndex, 0, lv.Items.Count - 1);
-
-            SendMessage(lv.Handle, LVM_ENSUREVISIBLE, topIndex, 0);
-
-            var rc = new RECT { Left = LVIR_BOUNDS };
-            SendMessage(lv.Handle, LVM_GETITEMRECT, topIndex, ref rc);
-
-            if (rc.Top != 0)
-                SendMessage(lv.Handle, LVM_SCROLL, 0, -rc.Top); // move it to the top
-        }
+        var top = list.View is View.Details or View.List ? list.TopItem : null;
+        var selected = list.SelectedItems.Count == 0 ? null : list.SelectedItems[0];
+        int? offset = top != null && selected != null && selected.Index >= top.Index
+            && selected.Bounds.Top < list.ClientSize.Height ? selected.Index - top.Index : null;
+        return new(top?.Index ?? 0, IdentityOf(top), IdentityOf(selected), offset);
     }
+
+    public void Restore(ListView list)
+    {
+        if (!list.IsHandleCreated || list.Items.Count == 0 || this == default) return;
+
+        int top = TopIndex;
+        foreach (ListViewItem item in list.Items)
+        {
+            if (IdentityOf(item) is not { } identity) continue;
+            if (identity == Top)
+            {
+                top = item.Index;
+                if (!Selected.HasValue) break;
+            }
+            if (identity != Selected) continue;
+
+            item.Selected = true;
+            item.Focused = true;
+            if (SelectedOffset.HasValue)
+            {
+                top = item.Index - SelectedOffset.Value;
+                break;
+            }
+        }
+
+        if (list.View is View.Details or View.List)
+            list.TopItem = list.Items[Math.Clamp(top, 0, list.Items.Count - 1)];
+    }
+
+    private static ProcessIdentity? IdentityOf(ListViewItem? item) => (item?.Tag as ProcessSnapshot)?.Identity;
 }

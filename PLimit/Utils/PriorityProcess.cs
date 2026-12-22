@@ -69,22 +69,10 @@ namespace PLimit.Utils
             TextBox searchBox,
             bool enable,
             string pid = "",
-            bool isStartUp = false)
-        {
-            if (!ProcessTarget.TryResolve(processesListBox, pid, out var target))
-                return;
-
-            var processManager = new ProcessesManage();
-            if (!processManager.SetThreadBoost(enable, target.ProcessId))
-                return;
-
-            SaveSettingIfRequested(
-                from,
-                target,
-                StoreSettings.SettingType.Wdptb,
-                SettingState.FromBoolean(enable));
-            RefreshIfRequested(from, processesListBox, label, searchBox, isStartUp);
-        }
+            bool isStartUp = false) =>
+            ProcessTarget.ApplySetting(from, processesListBox, label, searchBox, pid, isStartUp,
+                StoreSettings.SettingType.Wdptb, SettingState.FromBoolean(enable),
+                process => process.SetBoost(enable));
 
         private static void SetPriority(
             Form from,
@@ -93,48 +81,9 @@ namespace PLimit.Utils
             TextBox searchBox,
             ProcessPriorityClass priority,
             string pid,
-            bool isStartUp)
-        {
-            if (!ProcessTarget.TryResolve(processesListBox, pid, out var target))
-                return;
-
-            var processManager = new ProcessesManage();
-            if (!processManager.SetPriorityClass(priority, target.ProcessId))
-                return;
-
-            SaveSettingIfRequested(from, target, StoreSettings.SettingType.Priority, priority.ToString());
-            RefreshIfRequested(from, processesListBox, label, searchBox, isStartUp);
-        }
-
-        private static void SaveSettingIfRequested(
-            Form from,
-            ProcessTarget target,
-            StoreSettings.SettingType settingType,
-            string value)
-        {
-            if (!target.IsUserAction || !Properties.Settings.Default.isSaveingSettings)
-                return;
-
-            var settings = new StoreSettings();
-            settings.SaveAppliedSetting(from, settingType, target.ProcessName!, value);
-        }
-
-        private static void RefreshIfRequested(
-            Form from,
-            DoubleBufferedListView processesListBox,
-            Label label,
-            TextBox searchBox,
-            bool isStartUp)
-        {
-            if (isStartUp)
-                return;
-
-            from.BeginInvoke(new Action(() =>
-            {
-                var utils = new Utils();
-                utils.RefreshProcessList(from, processesListBox, label);
-                utils.SearchProcess(searchBox, processesListBox);
-            }));
-        }
+            bool isStartUp) =>
+            ProcessTarget.ApplySetting(from, processesListBox, label, searchBox, pid, isStartUp,
+                StoreSettings.SettingType.Priority, priority.ToString(),
+                process => process.Priority = priority);
     }
 }

@@ -203,11 +203,8 @@ namespace PLimit.Utils
                     return;
                 }
 
-                var data = Json.JsonManage.ReadJsonFromFile<ProcessData[]>(jsonFilePath);
-                var processData = data.LastOrDefault(item =>
-                    item != null && string.Equals(item.ProcessName, processName, StringComparison.OrdinalIgnoreCase));
-
-                if (processData == null)
+                var settings = StoreSettings.LoadByName(jsonFilePath);
+                if (!settings.TryGetValue(AutomationSettings.NormalizeName(processName), out var processData))
                 {
                     MessageBox.Show($"There are no settings saved for: {processName}", "Process Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
@@ -249,7 +246,7 @@ namespace PLimit.Utils
                     continue;
                 }
 
-                if (settings.TryGetValue(item.SubItems[0].Text, out var setting))
+                if (settings.TryGetValue(AutomationSettings.NormalizeName(item.Text), out var setting))
                     apply(setting, processId);
 
                 if (!string.IsNullOrEmpty(requestedPid))
@@ -262,24 +259,15 @@ namespace PLimit.Utils
             if (_settingsByName != null)
                 return _settingsByName;
 
-            var settings = new Dictionary<string, ProcessData>(StringComparer.OrdinalIgnoreCase);
-            if (!File.Exists(GlobalVars.LogFilePath))
-                return _settingsByName = settings;
-
             try
             {
-                foreach (var setting in Json.JsonManage.ReadJsonFromFile<ProcessData[]>(GlobalVars.LogFilePath))
-                {
-                    if (setting != null && !string.IsNullOrWhiteSpace(setting.ProcessName))
-                        settings[setting.ProcessName] = setting;
-                }
+                return _settingsByName = StoreSettings.LoadByName(GlobalVars.LogFilePath);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
             {
                 // A missing, unreadable, or malformed file must not crash startup.
+                return _settingsByName = new Dictionary<string, ProcessData>();
             }
-
-            return _settingsByName = settings;
         }
 
         private static string DisplayValue(string? value) =>

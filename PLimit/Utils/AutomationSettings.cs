@@ -66,8 +66,11 @@ public sealed class AutomationSettings
         }
     }
 
-    internal static string NormalizeName(string name) =>
-        name.Trim().EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name.Trim()[..^4] : name.Trim();
+    internal static string NormalizeName(string name)
+    {
+        name = name.Trim();
+        return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
+    }
 
     public AutomationRule? FindRule(string name) => Rules.LastOrDefault(rule =>
         string.Equals(ProcessRuleMatcher.NormalizePattern(rule.ProcessName), ProcessRuleMatcher.NormalizePattern(name), StringComparison.OrdinalIgnoreCase));

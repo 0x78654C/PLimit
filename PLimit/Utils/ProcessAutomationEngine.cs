@@ -44,6 +44,15 @@ internal sealed class ProcessAutomationEngine(Action<string> log)
     public int ActiveBalances => _states.Values.Count(s => s.PriorityReason == "Background balance");
     public int ActiveLimits => _states.Values.Count(s => s.OriginalAffinity.HasValue);
 
+    public bool TryReset()
+    {
+        if (_states.Values.Any(state => state.OriginalPriority.HasValue || state.OriginalAffinity.HasValue))
+            return false;
+        _states.Clear();
+        _lastErrors.Clear();
+        return true;
+    }
+
     public void Tick(IReadOnlyList<IAutomationProcess> processes, int foregroundPid, double? systemCpu,
         TimeSpan now, AutomationSettings settings, IReadOnlyDictionary<string, ProcessData> saved)
     {
@@ -59,7 +68,7 @@ internal sealed class ProcessAutomationEngine(Action<string> log)
                 _states[process.Identity] = state = new();
             try
             {
-                saved.TryGetValue(process.Name, out var persistent);
+                saved.TryGetValue(AutomationSettings.NormalizeName(process.Name), out var persistent);
                 var rule = settings.ResolveRule(process.Name);
                 bool hasPriority = persistent != null && Enum.TryParse<ProcessPriorityClass>(persistent.Property, out var priority)
                     && Enum.IsDefined(priority);
@@ -90,7 +99,9 @@ internal sealed class ProcessAutomationEngine(Action<string> log)
                 Attempt(() => UpdatePriority(process, state, boost ? "Foreground boost" : balance ? "Background balance" : ""));
                 Attempt(() => UpdateLimit(process, state, rule, foreground, now));
 
-                if (persistent != null && now >= state.NextSaved)
+                if (persistent == null)
+                    state.NextSaved = TimeSpan.Zero;
+                else if (now >= state.NextSaved)
                 {
                     state.NextSaved = now + TimeSpan.FromSeconds(5);
                     Attempt(() => process.ApplySaved(persistent, !state.OriginalPriority.HasValue, !state.OriginalAffinity.HasValue,

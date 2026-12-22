@@ -7,6 +7,7 @@ internal static class ProcessRuleMatcher
     public static string NormalizePattern(string pattern)
     {
         string normalized = AutomationSettings.NormalizeName(pattern);
+        if (!normalized.Contains("**", StringComparison.Ordinal)) return normalized;
         var result = new StringBuilder(normalized.Length);
         foreach (char c in normalized)
             if (c != '*' || result.Length == 0 || result[^1] != '*') result.Append(c);

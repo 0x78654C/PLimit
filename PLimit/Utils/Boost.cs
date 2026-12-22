@@ -12,34 +12,9 @@
         /// <param name="processesListBox"></param>
         /// <param name="label"></param>
         /// <param name="searchBox"></param>
-        public void SetBoost(Form from, DoubleBufferedListView processesListBox, Label label, TextBox searchBox, bool isEnable, string pid = "", bool isStartUP = false)
-        {
-            if (!ProcessTarget.TryResolve(processesListBox, pid, out var target))
-                return;
-
-            var processManager = new ProcessesManage();
-            if (!processManager.SetBoost(isEnable, target.ProcessId))
-                return;
-
-            if (target.IsUserAction && Properties.Settings.Default.isSaveingSettings)
-            {
-                var storeBoost = new StoreSettings();
-                storeBoost.SaveAppliedSetting(from,
-                    StoreSettings.SettingType.Boosted,
-                    target.ProcessName!,
-                    SettingState.FromBoolean(isEnable));
-            }
-
-            if (!isStartUP)
-            {
-                from.BeginInvoke(new Action(() =>
-                {
-                    var utils = new Utils();
-                    utils.RefreshProcessList(from, processesListBox, label);
-                    utils.SearchProcess(searchBox, processesListBox);
-                }));
-            }
-
-        }
+        public void SetBoost(Form from, DoubleBufferedListView processesListBox, Label label, TextBox searchBox, bool isEnable, string pid = "", bool isStartUP = false) =>
+            ProcessTarget.ApplySetting(from, processesListBox, label, searchBox, pid, isStartUP,
+                StoreSettings.SettingType.Boosted, SettingState.FromBoolean(isEnable),
+                process => process.SetBoost(isEnable));
     }
 }

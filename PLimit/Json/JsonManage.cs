@@ -79,7 +79,8 @@ namespace PLimit.Json
         /// <summary>
         /// Removes matching values from a JSON array.
         /// </summary>
-        public static void DeleteJsonData<T>(
+        /// <returns>The number of entries removed. An unchanged file is left untouched.</returns>
+        public static int DeleteJsonData<T>(
             string filePath,
             Func<IEnumerable<T>, IEnumerable<T>> toRemove)
         {
@@ -88,12 +89,14 @@ namespace PLimit.Json
             lock (FileLock)
             {
                 if (!File.Exists(filePath))
-                    return;
+                    return 0;
 
                 var items = ReadJsonFromFileCore<T[]>(filePath).ToList();
                 var removedItems = toRemove(items).ToHashSet();
-                items.RemoveAll(removedItems.Contains);
-                WriteJsonToFile(filePath, items);
+                int count = items.RemoveAll(removedItems.Contains);
+                if (count > 0)
+                    WriteJsonToFile(filePath, items);
+                return count;
             }
         }
 

@@ -190,19 +190,6 @@ namespace PLimit.Utils
         }
 
         /// <summary>
-        /// Set IO priority for all threads in a process.
-        /// </summary>
-        /// <param name="processId"></param>
-        /// <param name="priority"></param>
-        public bool SetIoPriorityAllThreads(int processId, IO_PRIORITY_HINT priority)
-        {
-            if (!Enum.IsDefined(priority)) return false;
-            if (priority >= IO_PRIORITY_HINT.High) EnablePrivilege("SeIncreaseBasePriorityPrivilege");
-            // Process-level I/O priority is inherited by newly created threads as well.
-            return WindowsAutomationProcess.SetIoPriority(processId, priority);
-        }
-
-        /// <summary>
         /// Get IO priority of a thread.
         /// </summary>
         /// <param name="t"></param>
@@ -244,7 +231,7 @@ namespace PLimit.Utils
         public IReadOnlyList<ProcessSnapshot> CaptureProcesses(CancellationToken cancellationToken = default)
         {
             var snapshots = new List<ProcessSnapshot>();
-            var storedProcessNames = LoadStoredProcessNames();
+            var storedSettings = LoadStoredSettings();
             var efficiency = new EfficiencyModeHelper();
             var processes = Process.GetProcesses();
 
@@ -268,11 +255,17 @@ namespace PLimit.Utils
                     }
 
                     string priority = "Unknown";
+                    long? startTime = null;
                     int? cpuCount = null;
                     string boost = "Unknown";
                     string efficiencyMode = "Unknown";
                     string user = "-";
 
+                    try { startTime = process.StartTime.ToFileTimeUtc(); }
+                    catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException or ArgumentException)
+                    {
+                        // Keep protected processes visible, but do not target them using a PID alone.
+                    }
                     try { priority = process.PriorityClass.ToString(); } catch { }
                     try { cpuCount = CountBits(process.ProcessorAffinity.ToInt64()); } catch { }
 
@@ -309,9 +302,10 @@ namespace PLimit.Utils
                         ioPriority,
                         boost,
                         efficiencyMode,
-                        storedProcessNames.Contains(processName),
+                        storedSettings.ContainsKey(AutomationSettings.NormalizeName(processName)),
                         threadBoost,
-                        user));
+                        user,
+                        startTime));
                 }
             }
             finally
@@ -330,6 +324,7 @@ namespace PLimit.Utils
         /// </summary>
         public void DisplayProcesses(DoubleBufferedListView listView, IEnumerable<ProcessSnapshot> snapshots)
         {
+            var position = ListViewScroll.Capture(listView);
             var items = snapshots.Select(snapshot => snapshot.ToListViewItem()).ToArray();
 
             listView.BeginUpdate();
@@ -343,6 +338,7 @@ namespace PLimit.Utils
             {
                 listView.EndUpdate();
             }
+            position.Restore(listView);
         }
 
         /// <summary>
@@ -351,28 +347,18 @@ namespace PLimit.Utils
         public void GetProcesses(ref DoubleBufferedListView listView) =>
             DisplayProcesses(listView, CaptureProcesses());
 
-        private static HashSet<string> LoadStoredProcessNames()
+        private static IReadOnlyDictionary<string, ProcessData> LoadStoredSettings()
         {
-            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (!File.Exists(GlobalVars.LogFilePath))
-                return names;
-
             try
             {
-                var settings = Json.JsonManage.ReadJsonFromFile<ProcessData[]>(GlobalVars.LogFilePath);
-                foreach (var setting in settings)
-                {
-                    if (setting != null && !string.IsNullOrWhiteSpace(setting.ProcessName))
-                        names.Add(setting.ProcessName);
-                }
+                return StoreSettings.LoadByName(GlobalVars.LogFilePath);
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
             {
                 // A malformed or concurrently replaced settings file should not prevent
                 // the process list from loading. It can be retried on the next refresh.
+                return new Dictionary<string, ProcessData>();
             }
-
-            return names;
         }
 
         private static (string IoPriority, string ThreadBoost) GetThreadStatus(Process process)
@@ -401,26 +387,6 @@ namespace PLimit.Utils
                 threadBoost.HasValue ? threadBoost.Value ? "Enabled" : "Disabled" : "Unknown");
         }
 
-
-        /// <summary>
-        /// Set priority class for a process.
-        /// </summary>
-        /// <param name="priorityClass"></param>
-        /// <param name="processId"></param>
-        public bool SetPriorityClass(ProcessPriorityClass priorityClass, int processId)
-        {
-            try
-            {
-                using var getProcess = Process.GetProcessById(processId);
-                getProcess.PriorityClass = priorityClass;
-                return true;
-            }
-            catch
-            {
-                MessageBox.Show("Failed to set priority class! Try running the application as administrator.", "Process Limitator", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return false;
-            }
-        }
 
         /// <summary>
         /// Set priority boost for a process.
@@ -603,79 +569,22 @@ namespace PLimit.Utils
         public int CountBits(long value)
             => BitOperations.PopCount(unchecked((ulong)value));
 
-        /// <summary>
-        /// 
-        /// </summary>
-        /// <param name="from"></param>
-        /// <param name="processesListBox"></param>
-        /// <param name="label"></param>
-        /// <param name="searchBox"></param>
-        /// <param name="pid"></param>
+        /// <summary>Confirm the captured instance and verify it again on the termination handle.</summary>
         public void KillProcess(Form from, DoubleBufferedListView processesListBox, Label label, TextBox searchBox, string pid = "")
         {
-            if (string.IsNullOrEmpty(pid) && processesListBox.SelectedItems.Count == 0)
-            {
-                MessageBox.Show("Select a process first.", "Process Limiter", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            if (!ProcessTarget.TryResolve(processesListBox, pid, out var target))
                 return;
-            }
 
-            string processId = string.IsNullOrEmpty(pid)
-                ? processesListBox.SelectedItems[0].SubItems[1].Text
-                : pid;
-
-            if (!int.TryParse(processId, out int parsedProcessId) || !IsPidValid(processId))
-            {
-                MessageBox.Show("Invalid PID. Refresh process list!", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
-
-            string processName = string.IsNullOrEmpty(pid)
-                ? processesListBox.SelectedItems[0].SubItems[0].Text
-                : processId;
-            if (MessageBox.Show(
-                    $"Terminate {processName} (PID {processId})?",
+            if (MessageBox.Show(from,
+                    $"Terminate {target.ProcessName} (PID {target.Identity.Pid})?",
                     "Confirm process termination",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning,
                     MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
 
-            try
-            {
-                using var getProcess = Process.GetProcessById(parsedProcessId);
-                getProcess.Kill();
-            }
-            catch
-            {
-                MessageBox.Show("Failed to kill process! Try running the application as administrator.", "Process Limitator", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-
-            from.BeginInvoke(new Action(() =>
-            {
-                var utils = new Utils();
-                utils.RefreshProcessList(from, processesListBox, label);
-                utils.SearchProcess(searchBox, processesListBox);
-            }));
-        }
-
-        /// <summary>
-        /// Check if the given PID corresponds to a running process.
-        /// </summary>
-        /// <param name="pid">The process ID to check.</param>
-        /// <returns>True if the PID corresponds to a running process, otherwise false.</returns>
-        public bool IsPidValid(string pid)
-        {
-            if (!int.TryParse(pid, out int processId))
-                return false;
-            try
-            {
-                using var process = Process.GetProcessById(processId);
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
+            target.TryApply(process => process.Terminate(), terminate: true);
+            Utils.RefreshAfterAction(from, processesListBox, label, searchBox);
         }
     }
 }

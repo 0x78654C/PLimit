@@ -57,6 +57,21 @@ public class AffinityTests
     }));
 
     [Fact]
+    public void PopulateMenu_VerifiesTheCapturedInstanceBeforeShowingCores() => WindowsTest.Run(() => WindowsTest.WithProcess(process =>
+    {
+        using var menu = new ToolStripMenuItem();
+        var snapshot = new ProcessSnapshot(process.ProcessName, process.Id, "", null, "", "", "", false, "", "",
+            process.StartTime.ToFileTimeUtc());
+        Affinity.PopulateMenu(menu, process.Id, (_, _) => { }, snapshot);
+        Assert.Equal(snapshot.Identity, menu.Tag);
+
+        var stale = snapshot with { StartTime = snapshot.StartTime - 1 };
+        Affinity.PopulateMenu(menu, process.Id, (_, _) => { }, stale);
+        Assert.Null(menu.Tag);
+        Assert.False(Assert.Single(menu.DropDownItems.Cast<ToolStripItem>()).Enabled);
+    }));
+
+    [Fact]
     public void SetAffinity_LastCore_RemainsChecked() => WindowsTest.Run(() => WindowsTest.WithProcess(process =>
     {
         using var menu = new ToolStripMenuItem { Tag = process.Id };
